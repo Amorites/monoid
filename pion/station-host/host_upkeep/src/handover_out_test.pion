@@ -192,7 +192,9 @@ fn ho_taken(from : sql_db::Db, to : sql_db::Db, by : String, tables : Array[Stri
   let thread = match from.first("SELECT id FROM threads WHERE home='chat:s'", []) { Ok(Some(r)) => sql_db::row_val(r, "id"); _ => panic("no thread") }
   for table in tables {
     if table == "letter_deliveries" {
-      let rows = match from.all("SELECT thread,n,session FROM letter_deliveries WHERE delivered_at IS NULL", []) { Ok(r) => r; Err(e) => panic(e.message) }
+      let has_held = from.has_column("letter_deliveries", "held_turn") is Ok(true)
+      let sql = "SELECT thread,n,session" + (if has_held { ",held_turn" } else { "" }) + " FROM letter_deliveries WHERE delivered_at IS NULL"
+      let rows = match from.all(sql, []) { Ok(r) => r; Err(e) => panic(e.message) }
       let took = to.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { for made in letters_for(t, came, rows)? { came.added_rows.push((table, made)) }; Ok(()) })
       ho_check(took.is_ok(), table)
       continue
@@ -384,4 +386,113 @@ test "hand_chat_out refuses to overwrite an existing handed_over row at commit t
   ho_check(row_text(row, "station") == "st-b", "original st-b handed_over row preserved, got " + row_text(row, "station"))
   vdb.close()
   ch_upkeep_cleanup(data)
+}
+
+test "letter_deliveries.held_turn survives handover insert and round-trip take_row_back" (w : World) {
+  station_sys::set_world(w)
+  let schema = fn() -> sql_db::Db {
+    let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+    ho_check(station_store::init_schema(db, wait_ms=1).is_ok(), "schema")
+    db
+  }
+  let (a, b) = (schema(), schema())
+  let run = fn(db : sql_db::Db, sql : String) -> Unit { match db.exec(sql) { Ok(_) => (); Err(e) => panic(e.message + ": " + sql) } }
+  let held_of = fn(db : sql_db::Db, n : Int64) -> String {
+    match db.first("SELECT COALESCE(held_turn,'') AS ht FROM letter_deliveries WHERE session='chat:s' AND n=?1", [sql_db::int64_to_json(n)]) {
+      Ok(Some(r)) => row_text(r, "ht")
+      _ => "<missing>"
+    }
+  }
+  let all = ["sessions", "threads", "entries", "letters", "turns", "deliveries", "letter_deliveries"]
+  run(a, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:s','chat','thread','claude','cc','/a','t',1,1,'w1');INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'chat','CHAT','1',1,'chat:s')")
+  run(a, "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'l1','agent','x','held letter',4,'{}'),(1,2,'l2','agent','x','fresh letter',5,'{}'),(1,3,'l3','agent','x','legacy letter',6,'{}')")
+  run(a, "INSERT INTO letter_deliveries(thread,n,session,held_turn) VALUES(1,1,'chat:s','t-hold-1'),(1,2,'chat:s',NULL),(1,3,'chat:s',NULL)")
+  run(b, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','9',1)")
+  let _ = ho_taken(a, b, "st-a", all)
+  ho_check(held_of(b, 1L) == "t-hold-1", "first insert preserves held_turn, got " + held_of(b, 1L))
+  ho_check(held_of(b, 2L) == "", "first insert preserves NULL held_turn, got " + held_of(b, 2L))
+  // Simulate legacy sender row without `held_turn` key.
+  let legacy_row : Map[String, base_codec::Json] = Map::new()
+  legacy_row.set("thread", sql_db::int64_to_json(1L))
+  legacy_row.set("n", sql_db::int64_to_json(3L))
+  legacy_row.set("session", base_codec::json_str("chat:s"))
+  let mut st_leg = station_store::HandoverImportState::new("st-a", "/st-a", "/here", "coming:w1", here_station=Some("st-b"))
+  let t_rows = match station_store::chat_page(a, "threads", sql_db::int64_to_json(1L)) { Ok(r) => r; Err(e) => panic(e.message) }
+  st_leg = match station_store::import_rows_tx(b, st_leg, "threads", t_rows) { Ok(v) => v.1; Err(e) => panic(e.message) }
+  ho_check(b.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = letters_for(t, st_leg, [legacy_row])?
+    Ok(())
+  }).is_ok(), "legacy row import")
+  ho_check(held_of(b, 3L) == "", "legacy row without held_turn keeps NULL")
+  // Round-trip back to `a` where row 1 was marked delivered and lost `held_turn`: `take_row_back` must restore both.
+  run(a, "UPDATE sessions SET ws='handed:w1' WHERE key='chat:s';UPDATE letter_deliveries SET delivered_at=99, held_turn=NULL WHERE session='chat:s' AND n=1")
+  run(a, "UPDATE sessions SET ws='coming:w1' WHERE key='chat:s'")
+  let _ = ho_taken(b, a, "st-b", all)
+  ho_check(held_of(a, 1L) == "t-hold-1", "round-trip take_row_back restores held_turn, got " + held_of(a, 1L))
+  ho_check(a.first("SELECT 1 FROM letter_deliveries WHERE session='chat:s' AND n=1 AND delivered_at IS NULL AND held_turn='t-hold-1'", []) is Ok(Some(_)), "round-trip clears delivered_at and keeps held_turn")
+  // Target missing `letter_deliveries.held_turn`: `ho_taken` (via `letters_for` / `ensure_held_columns`) auto-adds column and preserves `t-hold-1`.
+  let c = schema()
+  run(c, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','8',1)")
+  run(c, "DROP INDEX IF EXISTS letter_deliveries_pending; ALTER TABLE letter_deliveries DROP COLUMN held_turn")
+  ho_check(!(c.has_column("letter_deliveries", "held_turn") is Ok(true)), "c starts without held_turn")
+  let _ = ho_taken(a, c, "st-a", all)
+  ho_check(c.has_column("letter_deliveries", "held_turn") is Ok(true), "c auto-adds letter_deliveries.held_turn")
+  ho_check(held_of(c, 1L) == "t-hold-1", "c first insert preserves held_turn, got " + held_of(c, 1L))
+  run(c, "UPDATE sessions SET ws='handed:w1' WHERE key='chat:s';UPDATE letter_deliveries SET delivered_at=55, held_turn=NULL WHERE session='chat:s' AND n=1;DROP INDEX IF EXISTS letter_deliveries_pending;ALTER TABLE letter_deliveries DROP COLUMN held_turn;UPDATE sessions SET ws='coming:w1' WHERE key='chat:s'")
+  let _ = ho_taken(a, c, "st-a", all)
+  ho_check(c.has_column("letter_deliveries", "held_turn") is Ok(true) && held_of(c, 1L) == "t-hold-1", "c round-trip auto-adds and restores held_turn, got " + held_of(c, 1L))
+  c.close()
+  a.close()
+  b.close()
+}
+
+test "send_rows propagates has_column error for letter_deliveries.held_turn instead of silently omitting it" {
+  let schema = fn() -> sql_db::Db {
+    let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+    ho_check(station_store::init_schema(db, wait_ms=1).is_ok(), "schema")
+    db
+  }
+  let (a, b) = (schema(), schema())
+  let run = fn(db : sql_db::Db, sql : String) -> Unit { match db.exec(sql) { Ok(_) => (); Err(e) => panic(e.message + ": " + sql) } }
+  run(a, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:s','chat','thread','claude','cc','/a','t',1,1,'w1');INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'chat','CHAT','1',1,'chat:s')")
+  run(a, "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'l1','agent','x','held letter',4,'{}');INSERT INTO letter_deliveries(thread,n,session,held_turn) VALUES(1,1,'chat:s','t-hold-1')")
+  run(b, "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','9',1)")
+  let captured : Array[Map[String, base_codec::Json]] = []
+  let ask = fn(req : base_codec::Json, _f : Option[String]) -> Result[base_codec::Json, String] {
+    let ts = match jget(req, "tables") { Arr(xs) => xs; _ => [] }
+    for tbl in ts {
+      if jstr(tbl, "table") == "letter_deliveries" {
+        match jget(tbl, "rows") {
+          Arr(rs) => {
+            for r in rs {
+              match r { Obj(fs) => { let m : Map[String, base_codec::Json] = Map::new(); for kv in fs { m.set(kv.0, kv.1) }; captured.push(m) }; _ => () }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    Ok(base_codec::json_obj([]))
+  }
+  // Shadow pragma_table_info and bump main schema cookie so Db::has_column queries SQLite and errors.
+  run(a, "CREATE TEMP TABLE pragma_table_info(dummy INT); CREATE TABLE r13_cookie_bump(x INT); DROP TABLE r13_cookie_bump")
+  let sent1 = Sent::{ entries: Map::new(), letters: Map::new(), usage: Map::new(), counts: counts_zero(), given: [] }
+  ho_check(send_rows(a, ["chat:s"], false, true, false, sent1, false, ask) is Err(_), "send_rows must propagate has_column error")
+  ho_check(captured.length() == 0, "no letter_deliveries sent when has_column failed")
+  // After removing the fault, retry succeeds and preserves held_turn into target DB.
+  run(a, "DROP TABLE temp.pragma_table_info")
+  let sent2 = Sent::{ entries: Map::new(), letters: Map::new(), usage: Map::new(), counts: counts_zero(), given: [] }
+  match send_rows(a, ["chat:s"], false, true, false, sent2, false, ask) { Ok(_) => (); Err(e) => panic("retry send_rows failed: " + e) }
+  ho_check(captured.length() == 1, "one letter_delivery sent on retry, got " + captured.length().to_string())
+  let mut st = station_store::HandoverImportState::new("st-a", "/st-a", "/here", "coming:w1", here_station=Some("st-b"))
+  let t_rows = match station_store::chat_page(a, "threads", sql_db::int64_to_json(1L)) { Ok(r) => r; Err(e) => panic(e.message) }
+  st = match station_store::import_rows_tx(b, st, "threads", t_rows) { Ok(v) => v.1; Err(e) => panic(e.message) }
+  ho_check(b.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = letters_for(t, st, captured)?
+    Ok(())
+  }).is_ok(), "import captured letter_deliveries")
+  let got = match b.first("SELECT COALESCE(held_turn,'') AS ht FROM letter_deliveries WHERE session='chat:s' AND n=1", []) { Ok(Some(r)) => row_text(r, "ht"); _ => "" }
+  ho_check(got == "t-hold-1", "target letter_deliveries.held_turn preserved, got " + got)
+  a.close()
+  b.close()
 }

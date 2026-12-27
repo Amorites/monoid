@@ -335,10 +335,19 @@ fn send_rows(db : sql_db::Db, keys : Array[String], usage : Bool, letters : Bool
     // (a person's letting be of it as a restart cut it off, after its turns, only to a station that keeps them: `cutOffLetBe`)
     for table in (if again { ["deliveries"] } else if let_be { ["turns","cut_off_let_be","runtime_sessions","pins","opened_chats","deliveries"] } else { ["turns","runtime_sessions","pins","opened_chats","deliveries"] }) { let _ = pages(table,base_codec::json_str(k),None)? }
     // (letters for it not taken yet, where that station keeps them apart as this host does)
+    let has_held = if letters {
+      match db.has_column("letter_deliveries", "held_turn") {
+        Ok(b) => b
+        Err(e) => return Err(e.message)
+      }
+    } else {
+      false
+    }
     let mut at = (-1L,-1L)
     while letters {
       let (t0,n0) = at
-      let rows = match db.all("SELECT thread, n, session FROM letter_deliveries WHERE session=?1 AND delivered_at IS NULL AND (thread>?2 OR (thread=?2 AND n>?3)) ORDER BY thread, n LIMIT ?4",[base_codec::json_str(k),base_codec::json_int64(t0),base_codec::json_int64(n0),base_codec::json_int(HANDOVER_ROWS_MOST)]) { Ok(r) => r; Err(e) => return Err(e.message) }
+      let sql = "SELECT thread, n, session" + (if has_held { ", held_turn" } else { "" }) + " FROM letter_deliveries WHERE session=?1 AND delivered_at IS NULL AND (thread>?2 OR (thread=?2 AND n>?3)) ORDER BY thread, n LIMIT ?4"
+      let rows = match db.all(sql,[base_codec::json_str(k),base_codec::json_int64(t0),base_codec::json_int64(n0),base_codec::json_int(HANDOVER_ROWS_MOST)]) { Ok(r) => r; Err(e) => return Err(e.message) }
       for r in rows { sent.given.push(base_codec::json_arr([sql_db::row_val(r,"thread"),sql_db::row_val(r,"n"),sql_db::row_val(r,"session")])) }
       if rows.length() > 0 {
         let last = rows[rows.length()-1]

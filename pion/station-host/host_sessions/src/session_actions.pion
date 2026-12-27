@@ -130,7 +130,7 @@ fn dispatch_actor_owner_request(owner : TurnOwner, req : Request) -> Bool {
   }
 }
 
-fn pending_newest_for(db : sql_db::Db, owner : TurnOwner, key : String, failed~ : Option[Running] = None, said~ : Array[String] = []) -> Result[Option[String], (Int, String)] {
+fn pending_newest_for(db : sql_db::Db, owner : TurnOwner, key : String, failed~ : Option[Running] = None, requeued_person_marks~ : Option[Map[String, Bool]] = None, said~ : Array[String] = []) -> Result[Option[String], (Int, String)] {
   let noop = fn(_ : String, _ : host_runtime::CancelToken, _ : host_runtime::Mailbox[Request]) -> Unit {}
   match deliver_pending_prepare(db, owner, noop) {
     Ok(batches) => {
@@ -149,6 +149,9 @@ fn pending_newest_for(db : sql_db::Db, owner : TurnOwner, key : String, failed~ 
             if let Some(p) = run.pending { include(p) }
             if b.notices_upto > upto { return Ok(None) }
             for m in b.deliveries { if !sent.contains(base_codec::json_stringify(input_mark_json(m))) { return Ok(None) } }
+          }
+          if let Some(sent_marks) = requeued_person_marks {
+            for m in b.person_marks { if !sent_marks.contains(input_mark_key(m)) { return Ok(None) } }
           }
           said.push(b.newest_said())
           return Ok(Some(b.newest()))
@@ -303,12 +306,14 @@ fn drop_pending_in_tx(t : sql_db::Db, key : String, at : Int64, upto~ : Option[s
     return Ok((false, None))
   }
   let now = sql_db::int64_to_json(at)
+  let clear_d = delivery_clear_held_sql(t, "deliveries")?
+  let clear_l = delivery_clear_held_sql(t, "letter_deliveries")?
   let mut marked = 0
   for h in handed {
     let sql = if h.apart {
-      "UPDATE letter_deliveries SET delivered_at = ?1 WHERE thread = ?2 AND n = ?3 AND session = ?4 AND delivered_at IS NULL"
+      "UPDATE letter_deliveries SET delivered_at = ?1" + clear_l + " WHERE thread = ?2 AND n = ?3 AND session = ?4 AND delivered_at IS NULL"
     } else {
-      "UPDATE deliveries SET delivered_at = ?1 WHERE thread = ?2 AND n = ?3 AND session = ?4 AND delivered_at IS NULL"
+      "UPDATE deliveries SET delivered_at = ?1" + clear_d + " WHERE thread = ?2 AND n = ?3 AND session = ?4 AND delivered_at IS NULL"
     }
     let params = [now, sql_db::int64_to_json(h.thread), sql_db::int64_to_json(h.n), k]
     marked += if h.apart { t.run(sql, params)? } else { t.run_thread_entry(sql, params, h.thread)? }
@@ -801,10 +806,18 @@ fn cancel_retry(w : World, db : sql_db::Db, owner : TurnOwner, key : String, bod
   hold_now(db,owner,key)
   // (written first: one the store does not take is said, that retry still to come. What was said and waits, though a notice
   // came since, is left for a person's 重试)
-  let held = owner.failed_input.contains(key) || (match station_store::has_pending_db(db,key) { Ok(b) => b; Err(e) => return Err((500,e.message)) })
+  let held = owner.failed_input.contains(key) || owner.failover.held_said.contains(key) || (match station_store::has_pending_db(db,key) { Ok(b) => b; Err(e) => return Err((500,e.message)) })
+  let last_turn_id = text_column(last, "id")
+  let last_ended_at = int_column(last, "ended_at")
   let stopped = match wait_stopped(db,owner,key,held~) { Ok(b) => b; Err(e) => return Err((500,e.message)) }
+  if stopped && held && last_turn_id != "" {
+    owner.notices.stamp_held_until(key, last_turn_id, last_ended_at)
+  }
   wait_let_go(owner,key)
-  if stopped { told_session(owner,key) }
+  if stopped {
+    told_session(owner,key)
+    if held { hold_now(db,owner,key) }
+  }
   match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
   // (canceled by now, whether or not the store takes its words)
   match post_session_notice(w,db,owner.data,key,"station.notice.retryCanceled") { Err(err) => io_eprintln(w, "retry canceled, not said in " + key + ": " + err.message); Ok(_) => () }

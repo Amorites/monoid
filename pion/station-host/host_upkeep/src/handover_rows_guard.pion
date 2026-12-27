@@ -178,3 +178,17 @@ fn str_set_eq(a : Array[String], b : Array[String]) -> Bool {
   }
   true
 }
+
+fn ensure_letter_held_column_in_tx(t : sql_db::Db, rows : Array[Map[String, base_codec::Json]]) -> Result[Bool, sql_db::SqlError] {
+  if t.has_column("letter_deliveries", "held_turn")? { return Ok(true) }
+  let mut any_held = false
+  for r in rows {
+    if r.get("held_turn") is Some(Str(s)) && s != "" { any_held = true; break }
+  }
+  if !any_held { return Ok(false) }
+  match t.exec("ALTER TABLE letter_deliveries ADD COLUMN held_turn TEXT") {
+    Ok(_) => Ok(true)
+    Err(e) if e.message.contains("duplicate column name") => Ok(true)
+    Err(e) => Err(e)
+  }
+}
