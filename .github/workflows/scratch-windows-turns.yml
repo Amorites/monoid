@@ -1,0 +1,63 @@
+name: scratch windows turns
+on:
+  push:
+    branches: [scratch/windows-record-steps]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: scratch-windows-turns
+  cancel-in-progress: true
+jobs:
+  turns:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, target: win32-x64, temp: short }
+          - { os: windows-2025, target: win32-x64, temp: own }
+          - { os: windows-11-arm, target: win32-arm64, temp: own }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ matrix.target }}
+      BUILT_RUN: "52043394060"
+      BUILT_SHA: c224a6f5724cc96b6ce42cf27d363b2d50c0cf30
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github
+            scripts
+            station
+            shared
+            client
+            cloud
+            bin
+            test
+            pion/rules/js
+            pion/station-host/tests
+            pion/station/packages/host_shim/native
+            pion/station-main/packages/station_jobs/src
+      - uses: ./.github/actions/setup
+        with: { allow-preinstalled-node: 'true', pnpm: 'false' }
+      - name: The station of the finished run
+        run: |
+          bash scripts/download-artifact.sh --merge --allow-empty "$BUILT_RUN" "$RUNNER_TEMP/natives" "natives-$TARGET-$BUILT_SHA"
+          node scripts/native-handoff.mjs get "$RUNNER_TEMP/natives" "$BUILT_SHA" --targets "$TARGET"
+          echo "STILLFAIL_NATIVE_INBOX=$RUNNER_TEMP/natives" >> "$GITHUB_ENV"
+      - name: The turns
+        run: |
+          station="$(cygpath -w "$(node scripts/native.ts file station-pion "$TARGET")")"
+          runner="$(cygpath -w "$(node scripts/native.ts file runner "$TARGET")")"
+          echo "$station"; "$station" --version | cut -c1-200
+          if [ "${{ matrix.temp }}" = short ]; then
+            dir="$(cygpath -w "$RUNNER_TEMP/w-ABCdef")"; mkdir -p "$RUNNER_TEMP/w-ABCdef"
+            export TMP="$dir" TEMP="$dir" TMPDIR="$dir"
+          fi
+          node pion/station-host/tests/windows_turns.mjs "$station" "$runner" "its record read"

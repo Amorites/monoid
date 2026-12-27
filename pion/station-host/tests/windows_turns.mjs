@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -34,6 +34,8 @@ class Agent {
     pipe.Connect();
     StreamReader told = new StreamReader(pipe, utf8);
     Action<string> tell = delegate(string s) { byte[] b = utf8.GetBytes(s + "\n"); pipe.Write(b, 0, b.Length); pipe.Flush(); };
+    // (what ends it says why, or its case only runs out of time; and it ends there, not once Windows has reported it)
+    AppDomain.CurrentDomain.UnhandledException += delegate(object of, UnhandledExceptionEventArgs e) { tell("failed " + pid + " " + Regex.Replace(e.ExceptionObject.ToString(), "\\s+", " ")); Environment.Exit(1); };
     if (Array.IndexOf(a, "--child") >= 0) { tell("child " + pid); told.ReadLine(); return 0; }
     Mutex mine = new Mutex(false, name); bool alone;
     try { alone = mine.WaitOne(0); } catch (AbandonedMutexException) { alone = true; }
@@ -66,11 +68,13 @@ class Agent {
         say(result);
         // (written down after it is said, as Claude Code does, in a file it keeps open)
         if (record == null) {
+          tell("note cwd=" + Environment.CurrentDirectory + " config=" + Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR"));
           string dir = Path.Combine(Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR"), "projects", Regex.Replace(Environment.CurrentDirectory, "[^A-Za-z0-9]", "-"));
           Directory.CreateDirectory(dir);
           record = new FileStream(Path.Combine(dir, sid + ".jsonl"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
         }
         byte[] b = utf8.GetBytes(result + "\n"); record.Write(b, 0, b.Length); record.Flush();
+        tell("note wrote " + record.Name + " " + record.Length);
       }
       if (next == null) return 1;
       say("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":1,\"num_turns\":1,\"session_id\":\"" + sid + "\",\"result\":\"done\"}");
@@ -108,7 +112,9 @@ class Shut {
   }
 }`;
 
-const root = await mkdtemp(join(tmpdir(), "host-turns-"));
+// (by its long name, as a station's directory is: Windows may give the temporary one by its short name (`RUNNER~1`), while an
+// agent there is told the long one, and Claude Code names a chat's directory of records after it)
+const root = await mkdtemp(join(realpathSync.native(tmpdir()), "host-turns-"));
 const bin = join(root, "bin");
 await mkdir(bin);
 program(bin, "claude", AGENT);
@@ -121,6 +127,10 @@ async function agents(name) {
   const second = [];
   let go = false;
   let waiting = [];
+  let fail;
+  const failed = new Promise((_, no) => { fail = no; });
+  // (one may fail with no case left to hear it)
+  failed.catch(() => {});
   const told = () => { waiting = waiting.filter((w) => { const got = w.look(); if (got) w.found(got); return !got; }); };
   const server = createServer((socket) => {
     let mine;
@@ -128,6 +138,8 @@ async function agents(name) {
     socket.on("close", () => { if (mine) { running.delete(mine.pid); mine.over(); told(); } });
     createInterface({ input: socket }).on("error", () => {}).on("line", (line) => {
       const [kind, pid, what] = line.split(" ");
+      if (kind === "note") return console.log(`  ${line}`);
+      if (kind === "failed") return fail(new Error(`agent ${line}`));
       if (kind === "prompt") {
         prompts.push({ pid: Number(pid), what: what.split(",") });
         if (go) socket.write("go\n");
@@ -146,7 +158,7 @@ async function agents(name) {
   await once(server, "listening");
   const of = (kind) => [...running.values()].filter((p) => p.kind === kind);
   return {
-    prompts, second,
+    prompts, second, failed,
     agents: () => of("agent"),
     all: () => [...running.values()],
     /** What `look` gives, once an agent has said or ended what makes it give something. */
@@ -191,9 +203,13 @@ async function place(name) {
       at.up.send({ op: "stop" });
       assert.deepEqual(await at.up.ended, [0, null]);
     },
-    /** Its agents' door, once it serves. */
+    /** Its agents' door, once it serves; the app's door, told before it, is kept (`at.app`). */
     async door(station) {
-      for (;;) { const said = await station.next("serving"); if (said.serving === "mcp") return `http://127.0.0.1:${said.port}/admin-api`; }
+      for (;;) {
+        const { serving, port } = await station.next("serving");
+        if (serving === "mcp") return `http://127.0.0.1:${port}/admin-api`;
+        at.app = `http://127.0.0.1:${port}/app`;
+      }
     },
     async ask(door, path, body) {
       const answer = await fetch(door + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(20000) });
@@ -216,6 +232,7 @@ async function place(name) {
     say: (door, text) => at.ask(door, `/threads/${thread}/messages`, { text }),
     /** Whether the first message is noted as read by its agent, so that it is not given again. */
     noted: () => rows("SELECT d.delivered_at FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n WHERE e.text = 'fixture-first'")[0].delivered_at !== null,
+    lengths: () => rows("SELECT * FROM transcript_lengths"),
     turns: () => existsSync(join(data, "stillfail.db")) ? rows("SELECT id, kind, started_at, ended_at, outcome, detail FROM turns ORDER BY started_at") : [],
     async runner() {
       const dir = join(data, "run", "runners");
@@ -310,15 +327,33 @@ async function endedFirst(at, both) {
 
 const cases = {
   // Whoever has the chat open is told that its record is longer soon after each step, though nobody asks and no other step
-  // comes. (Three in this case's minute: the station's own look, half a minute after a step, would not do that.)
-  async "its record read after each step"(at) {
-    const stream = await fetch(`${at.here}/events?live=${encodeURIComponent(at.key)}`);
+  // comes. (Three in this case's minute: the station's own look, half a minute after a step, would not do that. Its name
+  // is short: it is twice in the record's path, and .NET Framework takes none of 260 characters.)
+  async "its record read"(at) {
+    const fs = await import("node:fs");
+    const t0 = performance.now(), ms = () => `${Math.round(performance.now() - t0)} ms`;
+    const look = async () => {
+      try {
+        const top = join(at.data, "transcripts", "claude");
+        for (const d of fs.readdirSync(top)) for (const f of fs.readdirSync(join(top, d))) console.log(`  ${ms()} file ${join(d, f)} ${fs.statSync(join(top, d, f)).size}`);
+        const mine = JSON.parse(fs.readFileSync(join(at.data, "run", "app.json"), "utf8"));
+        const said = await fetch(`${at.app}/sessions/${encodeURIComponent(at.key)}/timeline`, { headers: { authorization: `Bearer ${mine.token}` } });
+        console.log(`  ${ms()} timeline ${said.status} ${(await said.text()).slice(0, 600)}`);
+        console.log(`  ${ms()} lengths ${JSON.stringify(at.lengths())}`);
+      } catch (e) { console.log(`  ${ms()} look: ${e.message}`); }
+    };
+    const every = setInterval(look, 4000);
+    setTimeout(() => clearInterval(every), 45000);
+    // (by the door of the app beside the station, whose person's chat it is: to the agents' door it is another's)
+    const { token } = JSON.parse(await readFile(join(at.data, "run", "app.json"), "utf8"));
+    const stream = await fetch(`${at.app}/events?live=${encodeURIComponent(at.key)}`, { headers: { authorization: `Bearer ${token}` } });
     assert.ok(stream.ok, `GET /events: ${stream.status}`);
     let [heard, steps, from] = ["", 0, 0];
     const step = () => { from = performance.now(); at.one.step(); };
     step();
     for await (const chunk of stream.body) {
       heard += Buffer.from(chunk).toString("utf8");
+      console.log(`  ${ms()} said ${JSON.stringify(Buffer.from(chunk).toString("utf8")).slice(0, 700)}`);
       if (!heard.includes(`{"type":"timeline","start":${steps + 1},"entries":[],"key":${JSON.stringify(at.key)}}`)) continue;
       console.log(`  step ${++steps} heard of in ${Math.round(performance.now() - from)} ms`);
       if (steps === 3) break;
@@ -404,7 +439,7 @@ for (const [name, run] of Object.entries(cases)) {
   const dir = name.replaceAll(" ", "-");
   const at = await place(dir);
   try {
-    await within((late) => at.begin().then(() => run(at, late)).then(at.stop));
+    await within((late) => Promise.race([at.fixture.failed, at.begin().then(() => run(at, late)).then(at.stop)]));
     assert.deepEqual(at.fixture.second, [], "agents started beside another of their chat");
     console.log(`windows_turns: ok ${name} (${Math.round(performance.now() - from)} ms)`);
   } catch (e) {
