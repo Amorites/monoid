@@ -83,6 +83,7 @@ struct S3StepStats {
   mut uploaded_bytes : Int64
   mut remaining_chunks : Int
   mut remaining_bytes : Int64
+  mut remaining_known : Bool
   mut uploaded_logs : Int
   mut packs_added : Int
   mut hard_evicts : Int
@@ -99,7 +100,7 @@ struct S3StepStats {
 }
 
 fn S3StepStats::new() -> S3StepStats {
-  S3StepStats::{ uploaded_chunks: 0, uploaded_bytes: 0L, remaining_chunks: 0, remaining_bytes: 0L, uploaded_logs: 0, packs_added: 0, hard_evicts: 0, snapshot_hard_evicts: 0, rolled_back: false, gen_short: "", rem_scope: "all", plan_ms: 0L, upload_ms: 0L, commit_ms: 0L, skip_missing: 0, skip_oversized: 0, skip_read_err: 0 }
+  S3StepStats::{ uploaded_chunks: 0, uploaded_bytes: 0L, remaining_chunks: 0, remaining_bytes: 0L, remaining_known: false, uploaded_logs: 0, packs_added: 0, hard_evicts: 0, snapshot_hard_evicts: 0, rolled_back: false, gen_short: "", rem_scope: "all", plan_ms: 0L, upload_ms: 0L, commit_ms: 0L, skip_missing: 0, skip_oversized: 0, skip_read_err: 0 }
 }
 
 fn s3_skipped_attachments_line(target_id : String, missing : Int, stats : S3StepStats) -> String {
@@ -432,12 +433,14 @@ fn s3_log_stepped(log_err : (String) -> Unit, target_id : String, yields : Int, 
       Some(ss) => " uploaded_chunks=" + ss.uploaded_chunks.to_string() +
       " uploaded_logs=" + ss.uploaded_logs.to_string() +
       " uploaded_bytes=" + ss.uploaded_bytes.to_string() +
-      " remaining_chunks=" + ss.remaining_chunks.to_string() +
-      " remaining_bytes=" + ss.remaining_bytes.to_string() +
+      (if ss.remaining_known {
+        " remaining_chunks=" + ss.remaining_chunks.to_string() +
+        " remaining_bytes=" + ss.remaining_bytes.to_string()
+      } else { "" }) +
       (if ss.hard_evicts > 0 { " hard_evicts=" + ss.hard_evicts.to_string() } else { "" }) +
       (if ss.snapshot_hard_evicts > 0 { " snapshot_hard_evicts=" + ss.snapshot_hard_evicts.to_string() } else { "" }) +
       (if ss.gen_short != "" { " gen=" + ss.gen_short } else { "" }) +
-      " rem_scope=" + (if ss.rem_scope != "" { ss.rem_scope } else { "all" }) +
+      " rem_scope=" + (if !ss.remaining_known { "uncomputed" } else if ss.rem_scope != "" { ss.rem_scope } else { "all" }) +
       " plan_ms=" + (if ss.plan_ms < 0L { 0L } else { ss.plan_ms }).to_string() +
       " upload_ms=" + (if ss.upload_ms < 0L { 0L } else { ss.upload_ms }).to_string() +
       " commit_ms=" + (if ss.commit_ms < 0L { 0L } else { ss.commit_ms }).to_string()
@@ -533,7 +536,6 @@ fn s3_run_live_sync_pinned(
   on_snapshot_hard_evicts : (Int) -> Unit = fn(_) {},
   published_partial : Option[(Int64) -> Unit] = None,
   allow_inv_yield : Bool = true,
-  replay_pending : Option[Array[Bool]] = None,
 ) -> Result[Int, S3Failure] {
   let hot_chunks : Map[String, Bool] = Map::new()
   let on_she = fn(total : Int) -> Unit {
@@ -562,7 +564,7 @@ fn s3_run_live_sync_pinned(
   let r = if host_runtime::cancelled(level.stop) {
     Err(s3_failed(S3_STOPPED))
   } else {
-    live_sync(w, real, level, head, stamp, exports, published, refresh, prior, remember, store, retained_logs=retained_logs, has_newer_head=has_newer_head, step_ms=step_ms, step_staged=step_staged, verified_packs=verified_packs, now_mono_ms=now_mono_ms, log_err=Some(log_err), hot_chunks=(if hot_chunks.length() > 0 { Some(hot_chunks) } else { None }), step_stats=step_stats, on_landed=on_landed, on_hard_evicts=on_hard_evicts, published_partial=published_partial, allow_inv_yield=allow_inv_yield, replay_pending=replay_pending)
+    live_sync(w, real, level, head, stamp, exports, published, refresh, prior, remember, store, retained_logs=retained_logs, has_newer_head=has_newer_head, step_ms=step_ms, step_staged=step_staged, verified_packs=verified_packs, now_mono_ms=now_mono_ms, log_err=Some(log_err), hot_chunks=(if hot_chunks.length() > 0 { Some(hot_chunks) } else { None }), step_stats=step_stats, on_landed=on_landed, on_hard_evicts=on_hard_evicts, published_partial=published_partial, allow_inv_yield=allow_inv_yield)
   }
   let keep = match r {
     Err(e) => e.reason == "stepped" && !host_runtime::cancelled(level.stop) && closed.load() == 0

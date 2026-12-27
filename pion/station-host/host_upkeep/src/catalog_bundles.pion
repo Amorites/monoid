@@ -334,7 +334,8 @@ fn Catalog::precheck_archive_releases(self : Catalog, refs : Map[String, Bool],
 }
 
 fn Catalog::flush_bundles(self : Catalog, at : Int64,
-  archive_releases : Option[ArchiveReleaseCheck] = None) -> Result[Unit,String] {
+  archive_releases : Option[ArchiveReleaseCheck] = None,
+  broken_locators : Map[String, String] = Map::new()) -> Result[Unit,String] {
   let t_fb0 = clock_monotonic_us() / 1000L
   let res = fn() -> Result[Unit,String] {
     let was_unmutated = !self.archive_mutated
@@ -377,6 +378,7 @@ fn Catalog::flush_bundles(self : Catalog, at : Int64,
         self.last_stats.scan_a_ms = clock_monotonic_us() / 1000L - t_scan0
       }
       let packs : Map[String,Bool] = Map::new()
+      let confirmed_missing_packs : Map[String,Bool] = Map::new()
       let groups : Map[String,Array[String]] = Map::new()
       for ref in self.released.keys() {
         let bucket = self.bucket(ref)
@@ -398,13 +400,31 @@ fn Catalog::flush_bundles(self : Catalog, at : Int64,
             value = self.get(id)?.unwrap_or("")
             self.set(id,None)?
           }
-          if id.starts_with("b:") { packs.set(value,true) } else { self.retire(value)? }
+          if id.starts_with("b:") {
+            if ref.starts_with("c:") && value != "" && broken_locators.get(ref.slice(2, ref.length())) == Some(value) {
+              confirmed_missing_packs.set(value, true)
+            }
+            packs.set(value,true)
+          } else { self.retire(value)? }
         }
       }
       if (self.snapshot || self.opened_limit >= CATALOG_WARM_OPENED_LIMIT) && packs.length() > 0 {
         self.ensure_warm_opened_capacity(packs.length())
       }
-      for locator in packs.keys() { self.mark_pack(locator,at)? }
+      for locator in packs.keys() {
+        if confirmed_missing_packs.contains(locator) {
+          let mut held = false
+          self.scan("b:",fn(_,v) { if v == locator { held = true }; Ok(()) })?
+          if !held {
+            let parts = locator.split(" ")
+            if parts.length()!=4 || !station_replica::is_hash(parts[0]) || !station_replica::is_hash(parts[1]) { return Err(catalog_bad) }
+            self.set("d:"+parts[1],None)?
+            self.retire(self.base+"/objects/bundle/"+parts[0]+".enc")?
+          }
+        } else {
+          self.mark_pack(locator,at)?
+        }
+      }
       // `a:` refs were removed above, so releasing remaining unreferenced `c:`/`b:s:` (and writing `d:` or
       // retiring an empty pack) cannot mutate any archive. Reset strictly before `pack(items)`.
       if was_unmutated && only_cas_releases { self.archive_mutated = false }

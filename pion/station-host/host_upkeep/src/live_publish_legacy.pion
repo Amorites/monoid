@@ -183,6 +183,7 @@ fn live_note_step_remaining(
   }
   ss.remaining_chunks = rem_n
   ss.remaining_bytes = rem_b
+  ss.remaining_known = true
   ss.rem_scope = if plan.partial { "att" } else { "all" }
 }
 
@@ -258,6 +259,7 @@ fn live_verify_legacy_reuse_unlocked(
   open_catalog : () -> Result[Catalog, String],
   plan : LivePlan,
   stager : LiveStagedPass,
+  verified_packs : Option[LiveVerifiedPacks] = None,
 ) -> Result[LegacyReuseOutcome, String] {
   let stop = fn() -> Bool { host_runtime::cancelled(level.stop) }
   let snap = LiveSnapshot::{
@@ -387,9 +389,21 @@ fn live_verify_legacy_reuse_unlocked(
         Err(e) if live_is_stale_read_error(e) => {
           if snap.has_changed() || snap.mod_seq != seq_before { restart = true }
           else if moved_since_plan { return Ok(LegacyReuseOutcome::Retry) }
-          else { return Err(e) }
+          else {
+            if let Some(vp) = verified_packs {
+              for k in entries.keys() { let loc = entries[k].b_loc; if loc != "" { vp.remove(loc) } }
+            }
+            return Err(e)
+          }
         }
-        Err(e) => return Err(e)
+        Err(e) => {
+          if e.starts_with("S3 412") || live_adopt_prior_pack_missing_or_corrupt(e) || e == "Invalid S3 object size" {
+            if let Some(vp) = verified_packs {
+              for k in entries.keys() { let loc = entries[k].b_loc; if loc != "" { vp.remove(loc) } }
+            }
+          }
+          return Err(e)
+        }
       }
     }
     if restart {

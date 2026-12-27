@@ -219,7 +219,10 @@ fn Catalog::open(client : station_replica::S3Client, ws : String, origin : Strin
         _ if a.owner != origin && a.formerly => catalog_s3(fence.claim_formerly(state,a.owner,origin))?
         _ => catalog_s3(fence.claim(a.owner))?
       }
-      if next.pin.hash != old { (a.save)(next.pin,true)? }
+      if next.pin.hash != old {
+        (a.save)(next.pin,true)?
+        if replayed && old != "" { catalog_note_remote_replay(client.target, ws, origin) }
+      }
       state = Some(next)
     }
     None => ()
@@ -679,13 +682,14 @@ fn Catalog::commit(self : Catalog, events : Array[station_replica::S3Tombstone],
   prewritten : Option[Map[String, PrewrittenLeaf]] = None,
   on_adopt_prewritten : (String) -> Unit = fn(_ : String) -> Unit {},
   defer_delete : Bool = false,
-  prewritten_root : Option[PrewrittenRoot] = None) -> Result[Unit,String] {
+  prewritten_root : Option[PrewrittenRoot] = None,
+  broken_locators : Map[String, String] = Map::new()) -> Result[Unit,String] {
   let a = match self.access { Some(v) => v; None => return Err(catalog_bad) }
   let state = match self.state { Some(v) => v; None => return Err(catalog_bad) }
   if self.closed { return Err(catalog_bad) }
   let t_commit0 = clock_monotonic_us() / 1000L
   (a.check)()?
-  self.flush_bundles(if now >= 0L { now } else if events.length() > 0 { events[0].deleted_at } else { self.client.catalog_time() }, archive_releases=archive_releases)?
+  self.flush_bundles(if now >= 0L { now } else if events.length() > 0 { events[0].deleted_at } else { self.client.catalog_time() }, archive_releases=archive_releases, broken_locators=broken_locators)?
   for k in self.allocated.keys() { if !self.live_object(k) { return Err(catalog_bad) } }
   self.closed = true
   let t_del_prev0 = clock_monotonic_us() / 1000L

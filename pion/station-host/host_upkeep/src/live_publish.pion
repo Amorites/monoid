@@ -63,7 +63,8 @@ fn LiveView::publish(self : LiveView, heads : Map[String,LiveHead], head : stati
   prewritten : Option[Map[String, PrewrittenLeaf]] = None,
   on_adopt_prewritten : (String) -> Unit = fn(_ : String) -> Unit {},
   defer_delete : Bool = false, prewritten_head : Option[PrewrittenHead] = None,
-  prewritten_root : Option[PrewrittenRoot] = None, commit_now : Int64 = -1L) -> Result[Unit,String] {
+  prewritten_root : Option[PrewrittenRoot] = None, commit_now : Int64 = -1L,
+  broken_locators : Map[String, String] = Map::new()) -> Result[Unit,String] {
   let cat = self.cat
   cat.last_stats.refs_calls += 1
   let before = self.refs(heads)
@@ -123,7 +124,7 @@ fn LiveView::publish(self : LiveView, heads : Map[String,LiveHead], head : stati
   }
   s3_step("commit",fn() {
     cat.commit([],now=commit_now,publish=settled,archive_releases=archive_releases,
-      prewritten=prewritten,on_adopt_prewritten=on_adopt_prewritten,defer_delete=defer_delete,prewritten_root=prewritten_root)
+      prewritten=prewritten,on_adopt_prewritten=on_adopt_prewritten,defer_delete=defer_delete,prewritten_root=prewritten_root,broken_locators=broken_locators)
   })?
   heads.clear()
   for g in kept.keys() { heads.set(g,kept[g]) }
@@ -640,7 +641,7 @@ fn live_publish(
             None => false
           }
           let legacy_reuse_check : Option[LegacyReuseCheck] = if plan.legacy.length() > 0 && !(plan.hot && stager.missing > 0) && !stepped_on_whole {
-            match live_verify_legacy_reuse_unlocked(level, head, open_catalog, plan, stager) {
+            match live_verify_legacy_reuse_unlocked(level, head, open_catalog, plan, stager, verified_packs=verified_packs) {
               Ok(LegacyReuseOutcome::Verified(chk)) => Some(chk)
               Ok(LegacyReuseOutcome::Retry) => {
                 note_commit()

@@ -759,7 +759,7 @@ fn live_commit_pass(
       }
     }
     live_cs_finish_logs(commit_stats, t_seg, sweep_acc); seg_kind = -1
-    let main_plan = if !contended && !round_swept && !obj_swept {
+    let main_plan = if !contended && !round_swept && !obj_swept && plan.confirmed_broken_locators.length() == 0 {
       live_match_prewritten_plan(cat, prewrite, pw_head_valid, plan.mod_seq, false,
         head.gen, head.to, wire_partial, retire_older, false, head.batches, logs, stager)
     } else {
@@ -775,7 +775,7 @@ fn live_commit_pass(
         let transcripts : Map[String, Int64] = Map::new()
         for hash in tf.keys() { if inv.present.contains(hash) || meta.contains(hash) { transcripts.set(hash, tf[hash]) } }
         let wire = station_replica::Head::{ ..head, transcript_files: Some(transcripts), transcript_manifest: None, partial: wire_partial }
-        s3_step("head", fn() { view.publish(heads, wire, meta, retire_older, logs=logs, settled=settled, archive_releases=archive_releases, prewritten=pw_valid, on_adopt_prewritten=on_adopt, defer_delete=true, prewritten_head=pw_head_valid, prewritten_root=pw_root_valid, commit_now=commit_now) })
+        s3_step("head", fn() { view.publish(heads, wire, meta, retire_older, logs=logs, settled=settled, archive_releases=archive_releases, prewritten=pw_valid, on_adopt_prewritten=on_adopt, defer_delete=true, prewritten_head=pw_head_valid, prewritten_root=pw_root_valid, commit_now=commit_now, broken_locators=plan.confirmed_broken_locators) })
       }
     }
     if let Some(cs) = commit_stats { cs.head_ms = clock_monotonic_us() / 1000L - t_head0 }

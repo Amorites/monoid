@@ -1320,7 +1320,6 @@ test "production(broker): empty-S3-cred Broker target seals, evicts, restores, r
       retained_logs_needs_verify: false,
       verified_packs: LiveVerifiedPacks::new(),
       conditions_checked: Map::new(),
-      replay_pending: [false],
     }
     let s3_bk = S3Backup::{
       drained: Channel::new(1),
