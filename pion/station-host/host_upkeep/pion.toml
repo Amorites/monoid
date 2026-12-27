@@ -22,6 +22,7 @@ toml = { workspace = true }
 sql_db = { path = "../../station/packages/sql_db" }
 sqlite_ffi = { workspace = true }
 station_jobs = { path = "../../station-main/packages/station_jobs" }
+fs = { workspace = true }
 proc = { git = "https://github.com/AFK-surf/pion.git", rev = "924997c0ce5a013dd70c4ade44af41bcb9ac74bf", subdir = "std/proc" }
 station_cli = { path = "../../station-main/packages/station_cli" }
 station_drivers = { path = "../../station-main/packages/station_drivers" }
