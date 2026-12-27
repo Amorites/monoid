@@ -46,6 +46,7 @@ struct LivePrewrite {
   mut flush_now_ms : Int64
   adopt_present : Map[String, String]
   adopt_broken : Map[String, String]
+  adopt_broken_locs : Map[String, Bool]
   all_paths : Array[String]
   adopted_paths : Array[String]
   unpublished_paths : Array[String]
@@ -57,7 +58,7 @@ struct LivePrewrite {
 fn live_empty_prewrite() -> LivePrewrite {
   LivePrewrite::{
     snap: None, leaves: Map::new(), head: None, plan: None, root: None, flush_now_ms: -1L,
-    adopt_present: Map::new(), adopt_broken: Map::new(),
+    adopt_present: Map::new(), adopt_broken: Map::new(), adopt_broken_locs: Map::new(),
     all_paths: [], adopted_paths: [], unpublished_paths: [], commit_uncertain: false, aborted: false,
     stale_read_err: None,
   }
@@ -113,6 +114,108 @@ fn live_note_publish_err(cat : Catalog, prewrite : Option[LivePrewrite]) -> Unit
   }
 }
 
+fn live_evict_broken_pack(st : LiveInvState, verified_packs : Option[LiveVerifiedPacks], bad_loc : String) -> Unit {
+  if let Some(vp) = verified_packs { vp.remove(bad_loc) }
+  for h in st.verified_small.keys() {
+    if st.verified_small[h] == bad_loc {
+      live_clear_verified(st, h)
+      st.confirmed_broken_locators.set(h, bad_loc)
+      st.inv.broken.set(h, true)
+    }
+  }
+}
+
+fn live_check_broken_pack_siblings_unlocked(
+  plan : LivePlan,
+  replaced : Map[String, Bool],
+  bad_locs : Map[String, Bool],
+  carry : LiveCarry,
+  verified_packs : Option[LiveVerifiedPacks],
+  read_get : (String) -> Result[Option[String], String],
+) -> Result[Bool, String] {
+  if bad_locs.length() == 0 { return Ok(false) }
+  let vp_entries : Map[String, Bool] = Map::new()
+  let mut any_new = false
+  for loc in bad_locs.keys() {
+    if !carry.broken_locs.contains(loc) { any_new = true }
+    carry.broken_locs.set(loc, true)
+    if let Some(vp) = verified_packs {
+      if let Some(entry) = vp.packs.get(loc) {
+        for ek in entry.entries.keys() { vp_entries.set(ek, true) }
+      }
+      vp.remove(loc)
+    }
+  }
+  if !any_new { return Ok(false) }
+  let mut hit = false
+  for h in plan.verified_small.keys() {
+    if !replaced.contains(h) && bad_locs.contains(plan.verified_small[h]) { hit = true }
+  }
+  for h in plan.existing.keys() {
+    if replaced.contains(h) { continue }
+    if vp_entries.contains("b:s:" + h) {
+      carry.recheck_existing.set(h, true)
+      hit = true
+      continue
+    }
+    match read_get("c:" + h)? {
+      Some(v) if v == "b:s:" + h => match read_get(v)? {
+        Some(loc) if bad_locs.contains(loc) => {
+          carry.recheck_existing.set(h, true)
+          hit = true
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  Ok(hit)
+}
+
+fn live_prewrite_broken_pack_retry(
+  plan : LivePlan,
+  stager : LiveStagedPass,
+  prewrite : LivePrewrite,
+  carry : LiveCarry,
+  verified_packs : Option[LiveVerifiedPacks],
+) -> Result[Bool, String] {
+  if prewrite.adopt_broken_locs.length() == 0 { return Ok(false) }
+  match live_check_broken_pack_siblings_unlocked(plan, stager.newly_written, prewrite.adopt_broken_locs, carry, verified_packs, fn(k) { plan.cat.get(k) }) {
+    Ok(hit) => Ok(hit)
+    Err(e) if live_is_stale_read_error(e) => Ok(true)
+    Err(e) => Err(e)
+  }
+}
+
+// Pure in-memory locked fallback: zero remote S3 or cold catalog leaf reads.
+fn live_commit_broken_pack_retry(
+  plan : LivePlan,
+  replaced : Map[String, Bool],
+  bad_locs : Map[String, Bool],
+  carry : LiveCarry,
+  verified_packs : Option[LiveVerifiedPacks],
+) -> Bool {
+  if bad_locs.length() == 0 { return false }
+  let mut any_new = false
+  for loc in bad_locs.keys() {
+    if !carry.broken_locs.contains(loc) { any_new = true }
+    carry.broken_locs.set(loc, true)
+    if let Some(vp) = verified_packs { vp.remove(loc) }
+  }
+  if !any_new { return false }
+  let mut hit = false
+  for h in plan.verified_small.keys() {
+    if !replaced.contains(h) && bad_locs.contains(plan.verified_small[h]) { hit = true }
+  }
+  for h in plan.existing.keys() {
+    if !replaced.contains(h) {
+      carry.recheck_existing.set(h, true)
+      hit = true
+    }
+  }
+  hit
+}
+
 fn live_adopt_prior_pack_missing_or_corrupt(e : String) -> Bool {
   e == s3_error_text(station_replica::S3ErrorKind::NotFound) ||
   e == catalog_bad ||
@@ -134,6 +237,8 @@ fn live_precheck_adopt_small_priors(
   verified_broken : Option[Map[String, String]] = None,
   prewrite_present : Option[Map[String, String]] = None,
   prewrite_broken : Option[Map[String, String]] = None,
+  broken_locs : Option[Map[String, Bool]] = None,
+  known_broken_locs : Option[Map[String, Bool]] = None,
 ) -> Result[Map[String, Bool], String] {
   let seen : Map[String, Bool] = Map::new()
   let by_loc : Map[String, Array[String]] = Map::new()
@@ -148,6 +253,13 @@ fn live_precheck_adopt_small_priors(
         Some(prior) if prior == "b:s:" + stored => match cat.get(prior)? {
           Some(loc) => match live_bundle_path(cat, loc) {
             Ok(bp) if !prev_set.contains(bp) => {
+              let known_bad = match known_broken_locs { Some(m) => m.contains(loc); None => false }
+              if known_bad {
+                seen.set(stored, true)
+                checked_broken.set(stored, true)
+                if let Some(vb) = verified_broken { vb.set(stored, loc) }
+                continue
+              }
               let pw_bad = match prewrite_broken { Some(m) => m.get(stored) == Some(loc); None => false }
               if pw_bad {
                 seen.set(stored, true)
@@ -190,6 +302,7 @@ fn live_precheck_adopt_small_priors(
           } else {
             checked_broken.set(stored, true)
             if let Some(vb) = verified_broken { vb.set(stored, loc) }
+            if let Some(bl) = broken_locs { bl.set(loc, true) }
           }
         }
       }
@@ -198,6 +311,7 @@ fn live_precheck_adopt_small_priors(
           checked_broken.set(stored, true)
           if let Some(vb) = verified_broken { vb.set(stored, loc) }
         }
+        if let Some(bl) = broken_locs { bl.set(loc, true) }
       }
       Err(e) => return Err(e)
     }
@@ -213,6 +327,7 @@ fn live_prewrite_pass(
   plan : LivePlan,
   stager : LiveStagedPass,
   archive_releases : Option[ArchiveReleaseCheck],
+  known_broken_locs : Option[Map[String, Bool]] = None,
 ) -> Result[LivePrewrite, String] {
   if stager.logs_left || (plan.hot && stager.missing > 0) { return Ok(live_empty_prewrite()) }
   match plan.current {
@@ -227,7 +342,7 @@ fn live_prewrite_pass(
   let snap = plan.cat.clone_readonly_snapshot()
   let pw = LivePrewrite::{
     snap: Some(snap), leaves: Map::new(), head: None, plan: None, root: None, flush_now_ms: -1L,
-    adopt_present: Map::new(), adopt_broken: Map::new(),
+    adopt_present: Map::new(), adopt_broken: Map::new(), adopt_broken_locs: Map::new(),
     all_paths: [], adopted_paths: [], unpublished_paths: [], commit_uncertain: false, aborted: false,
     stale_read_err: None,
   }
@@ -252,10 +367,12 @@ fn live_prewrite_pass(
       }
     }
     let pre_broken = match live_precheck_adopt_small_priors(snap, inv_copy, stager.bundles, false, prev_set,
-      verified_present=Some(pw.adopt_present), verified_broken=Some(pw.adopt_broken)) {
+      verified_present=Some(pw.adopt_present), verified_broken=Some(pw.adopt_broken),
+      broken_locs=Some(pw.adopt_broken_locs), known_broken_locs=known_broken_locs) {
       Ok(b) => b
       Err(e) => { adopt_precheck_err = Some(e); return Err(e) }
     }
+    if pw.adopt_broken_locs.length() > 0 { pw.aborted = true; return Ok(()) }
     for b in stager.bundles {
       if stop() { return Err(S3_STOPPED) }
       match live_adopt_bundle(snap, inv_copy, b, false, false, now_ms, dummy_carry, prev_set,

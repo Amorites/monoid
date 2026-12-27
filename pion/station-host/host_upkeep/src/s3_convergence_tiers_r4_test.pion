@@ -393,13 +393,13 @@ test "R4 P1-3 (a): live_keeps_prior evicts corrupt 2-entry archive pack while pr
       mod_seq: mod_seq, sweep_seq: catalog_sweep_seq(rig.legacy.client.target, rig.legacy.ws, rig.legacy.origin),
     }
     let snap = LiveSnapshot::{ cat: cat, view: view, mod_seq: mod_seq, level: level, ws: rig.legacy.ws, origin: rig.legacy.origin, open_catalog: fn() { llu_open_with(rig, client) } }
+    debug_assert(vp.covers(bad_loc, [sib_stored], 100L), mode + ": sibling must hit covers before eviction")
     let kept = live_ok(live_keeps_prior(plan, snap, comp_meta.stored_sha256, verified_packs=Some(vp)))
-    debug_assert(kept == Some(false), mode + ": live_keeps_prior returns Some(false)")
+    debug_assert(kept.is_none(), mode + ": live_keeps_prior must abort round (None) when unreplaced sibling depends on bad_loc")
     debug_assert(!vp.packs.contains(bad_loc), mode + ": bad_loc evicted from verified_packs")
-    debug_assert(!vp.covers(bad_loc, ["b:s:" + sib_stored], 100L), mode + ": sibling must not hit covers after eviction")
+    debug_assert(!vp.covers(bad_loc, [sib_stored], 100L), mode + ": sibling must not hit covers after eviction")
     debug_assert(vp.packs.contains(healthy_loc), mode + ": healthy_loc preserved")
-    debug_assert(!plan.inv.present.contains(sib_stored) && !plan.verified_small.contains(sib_stored), mode + ": sibling proof invalidated in plan")
-    debug_assert(plan.inv.broken.contains(sib_stored) && plan.confirmed_broken_locators.get(sib_stored) == Some(bad_loc), mode + ": sibling marked broken with bad_loc")
+    debug_assert(plan.inv.present.contains(sib_stored) && plan.verified_small.contains(sib_stored), mode + ": sibling must not be silently dropped from plan in-place")
   }
   brd_rm_rf(rig.root)
 }

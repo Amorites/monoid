@@ -60,6 +60,8 @@ fn LiveCarry::clear(self : LiveCarry) -> Unit {
   self.bundles.clear()
   self.logs.clear()
   self.verify_paths.clear()
+  self.recheck_existing.clear()
+  self.broken_locs.clear()
   self.swept = false
 }
 

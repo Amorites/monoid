@@ -642,7 +642,7 @@ fn live_publish(
             None => false
           }
           let legacy_reuse_check : Option[LegacyReuseCheck] = if plan.legacy.length() > 0 && !(plan.hot && stager.missing > 0) && !stepped_on_whole {
-            match live_verify_legacy_reuse_unlocked(level, head, open_catalog, plan, stager, verified_packs=verified_packs) {
+            match live_verify_legacy_reuse_unlocked(level, head, open_catalog, plan, stager, verified_packs=verified_packs, carry=Some(carry)) {
               Ok(LegacyReuseOutcome::Verified(chk)) => Some(chk)
               Ok(LegacyReuseOutcome::Retry) => {
                 note_commit()
@@ -679,7 +679,15 @@ fn live_publish(
             Err(e) => { note_commit(); return Err(e) }
           }
           // Phase 1B (cont.): unlocked snapshot simulation + P1 leaf prewrite + bundle pack warm-up.
-          let prewrite = match live_prewrite_pass(level,head,tf,retire,plan,stager,archive_releases) { Ok(v) => v; Err(e) => { note_commit(); return Err(e) } }
+          let prewrite = match live_prewrite_pass(level,head,tf,retire,plan,stager,archive_releases,known_broken_locs=Some(carry.broken_locs)) { Ok(v) => v; Err(e) => { note_commit(); return Err(e) } }
+          let pw_retry = match live_prewrite_broken_pack_retry(plan,stager,prewrite,carry,verified_packs) { Ok(v) => v; Err(e) => { live_finish_prewrite(level,prewrite,false,None); note_commit(); return Err(e) } }
+          if pw_retry {
+            live_finish_prewrite(level,prewrite,false,None); note_commit(); proven.clear()
+            if let Some(vp) = verified_packs { vp.clear() }
+            if let Some(rl) = retained_logs { let _ = live_retained_logs_sync(rl,gen,head.batches,carry.logs) }
+            retries += 1; if retries > LIVE_MAX_COMMIT_RETRIES { return Err("S3 catalog changed repeatedly during upload") }
+            pass -= 1; continue
+          }
           // Phase 2: short lock to verify contended deps against fresh catalog (zero bulk LIST/HEAD/verify_small/DELETE) and commit.
           let rollback_paths : Array[String] = []
           let cstats = LiveCommitStats::new()

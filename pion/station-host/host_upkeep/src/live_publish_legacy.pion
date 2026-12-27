@@ -210,16 +210,28 @@ fn live_legacy_read_row(snap : LiveSnapshot, seq_before : Int, key : String) -> 
 }
 
 // Check whether a `newly_written` stored hash already has a prior `c:<stored>` row
-// in the catalog, aliasing `plan`'s 7 inventory maps through a single `LiveInvState`
-// view so `live_recheck_entry` keeps `inv`, `verified_*`, and `confirmed_broken_*`
-// in sync for both uncontended and contended Phase 2 paths. Returns `Some(true)` when
-// a healthy prior exists, `Some(false)` when absent or missing/corrupt, and `None`
-// on snapshot retry exhaustion.
+// in the catalog using a scratch `LiveInvState` so a confirmed missing/corrupt pack
+// never mutates `plan.inv.present` in place while unreplaced siblings still depend on it.
+// Returns `Some(true)` when a healthy prior exists, `Some(false)` when absent or safe
+// to replace without leaving unreplaced siblings on a bad pack, and `None` to retry.
+fn live_sync_rechecked_entry(dst : LiveInvState, src : LiveInvState, stored : String) -> Unit {
+  if src.inv.present.contains(stored) { dst.inv.present.set(stored, true) } else { let _ = dst.inv.present.remove(stored) }
+  if src.inv.broken.contains(stored) { dst.inv.broken.set(stored, true) } else { let _ = dst.inv.broken.remove(stored) }
+  match src.verified_cas.get(stored) { Some(v) => dst.verified_cas.set(stored, v); None => { let _ = dst.verified_cas.remove(stored) } }
+  match src.verified_small.get(stored) { Some(v) => dst.verified_small.set(stored, v); None => { let _ = dst.verified_small.remove(stored) } }
+  match src.verified_c_pages.get(stored) { Some(v) => dst.verified_c_pages.set(stored, v); None => { let _ = dst.verified_c_pages.remove(stored) } }
+  match src.verified_b_pages.get(stored) { Some(v) => dst.verified_b_pages.set(stored, v); None => { let _ = dst.verified_b_pages.remove(stored) } }
+  match src.confirmed_broken_paths.get(stored) { Some(v) => dst.confirmed_broken_paths.set(stored, v); None => { let _ = dst.confirmed_broken_paths.remove(stored) } }
+  match src.confirmed_broken_locators.get(stored) { Some(v) => dst.confirmed_broken_locators.set(stored, v); None => { let _ = dst.confirmed_broken_locators.remove(stored) } }
+}
+
 fn live_keeps_prior(
   plan : LivePlan,
   snap : LiveSnapshot,
   stored : String,
   verified_packs : Option[LiveVerifiedPacks] = None,
+  replaced : Option[Map[String, Bool]] = None,
+  carry : Option[LiveCarry] = None,
 ) -> Result[Option[Bool], String] {
   match snap.read_cat_get("c:" + stored) {
     Ok(None) => return Ok(Some(false))
@@ -236,11 +248,55 @@ fn live_keeps_prior(
     confirmed_broken_paths: plan.confirmed_broken_paths,
     confirmed_broken_locators: plan.confirmed_broken_locators,
   }
-  match live_recheck_entry(snap, stored, plan_st, verified_packs=verified_packs) {
-    Ok(()) => Ok(Some(plan.inv.present.contains(stored)))
+  let tmp_st = LiveInvState::new()
+  let eff_replaced = replaced.unwrap_or(Map::new())
+  let eff_carry = carry.unwrap_or(LiveCarry::new())
+  match live_recheck_entry(snap, stored, tmp_st, verified_packs=None) {
+    Ok(()) => match tmp_st.confirmed_broken_locators.get(stored) {
+      Some(bad_loc) => {
+        let bad_map : Map[String, Bool] = Map::new()
+        bad_map.set(bad_loc, true)
+        match live_check_broken_pack_siblings_unlocked(plan, eff_replaced, bad_map, eff_carry, verified_packs, fn(k) { snap.read_cat_get(k) }) {
+          Ok(true) => Ok(None)
+          Ok(false) => {
+            live_clear_verified(plan_st, stored)
+            match tmp_st.verified_c_pages.get(stored) { Some(cp) => plan.verified_c_pages.set(stored, cp); None => () }
+            plan.confirmed_broken_locators.set(stored, bad_loc)
+            plan.inv.broken.set(stored, true)
+            Ok(Some(false))
+          }
+          Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => Ok(None)
+          Err(e) => Err(e)
+        }
+      }
+      None => {
+        live_sync_rechecked_entry(plan_st, tmp_st, stored)
+        Ok(Some(tmp_st.inv.present.contains(stored)))
+      }
+    }
     Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => Ok(None)
-    Err(e) if live_adopt_prior_pack_missing_or_corrupt(e) => {
+    Err(e) if live_adopt_prior_pack_missing_or_corrupt(e) || e == "Invalid S3 object size" => {
+      let bad_loc = match tmp_st.confirmed_broken_locators.get(stored) {
+        Some(v) => v
+        None => match snap.read_cat_get("b:s:" + stored) {
+          Ok(Some(v)) => v
+          Ok(None) => ""
+          Err(re) if re == LIVE_PLAN_RETRY_SENTINEL => return Ok(None)
+          Err(re) => return Err(re)
+        }
+      }
+      if bad_loc != "" {
+        let bad_map : Map[String, Bool] = Map::new()
+        bad_map.set(bad_loc, true)
+        match live_check_broken_pack_siblings_unlocked(plan, eff_replaced, bad_map, eff_carry, verified_packs, fn(k) { snap.read_cat_get(k) }) {
+          Ok(true) => return Ok(None)
+          Ok(false) => ()
+          Err(re) if re == LIVE_PLAN_RETRY_SENTINEL => return Ok(None)
+          Err(re) => return Err(re)
+        }
+      }
       live_clear_verified(plan_st, stored)
+      if bad_loc != "" { plan.confirmed_broken_locators.set(stored, bad_loc) }
       if snap.mod_seq == plan.mod_seq {
         plan.inv.broken.set(stored, true)
       }
@@ -261,6 +317,7 @@ fn live_verify_legacy_reuse_unlocked(
   plan : LivePlan,
   stager : LiveStagedPass,
   verified_packs : Option[LiveVerifiedPacks] = None,
+  carry : Option[LiveCarry] = None,
 ) -> Result[LegacyReuseOutcome, String] {
   let stop = fn() -> Bool { host_runtime::cancelled(level.stop) }
   let snap = LiveSnapshot::{
@@ -279,7 +336,7 @@ fn live_verify_legacy_reuse_unlocked(
     let stored = m.stored_sha256
     if seen_stored.contains(stored) || !live_matches_legacy(plan.legacy, hash, m.orig_size) { continue }
     if stager.newly_written.contains(stored) {
-      match live_keeps_prior(plan, snap, stored, verified_packs=verified_packs)? {
+      match live_keeps_prior(plan, snap, stored, verified_packs=verified_packs, replaced=Some(stager.newly_written), carry=carry)? {
         Some(true) => ()
         Some(false) => continue
         None => return Ok(LegacyReuseOutcome::Retry)

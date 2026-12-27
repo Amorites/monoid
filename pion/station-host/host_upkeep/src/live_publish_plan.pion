@@ -131,17 +131,6 @@ fn live_clear_verified(st : LiveInvState, hash : String) -> Unit {
   let _ = st.verified_b_pages.remove(hash)
 }
 
-fn live_evict_broken_pack(st : LiveInvState, verified_packs : Option[LiveVerifiedPacks], bad_loc : String) -> Unit {
-  if let Some(vp) = verified_packs { vp.remove(bad_loc) }
-  for h in st.verified_small.keys() {
-    if st.verified_small[h] == bad_loc {
-      live_clear_verified(st, h)
-      st.confirmed_broken_locators.set(h, bad_loc)
-      st.inv.broken.set(h, true)
-    }
-  }
-}
-
 fn live_recheck_entry(snap : LiveSnapshot, hash : String, st : LiveInvState, from_stale_seq : Bool = false, verified_packs : Option[LiveVerifiedPacks] = None) -> Result[Unit, String] {
   let mut attempts = 0
   let mut first = from_stale_seq
@@ -279,7 +268,7 @@ fn live_recheck_entry(snap : LiveSnapshot, hash : String, st : LiveInvState, fro
 fn live_inventory_verified(
   snap : LiveSnapshot, wanted : Map[String, Bool], verified_packs : Option[LiveVerifiedPacks],
   init_sweep_seq : Int, step_ms : Int64, has_newer_head : () -> Bool, now_mono_ms : () -> Int64,
-  step_stats : Option[S3StepStats] = None, allow_inv_yield : Bool = true,
+  step_stats : Option[S3StepStats] = None, allow_inv_yield : Bool = true, broken_locs : Option[Map[String, Bool]] = None,
 ) -> Result[LiveInvState, String] {
   let st = LiveInvState::new()
   let mut packs_added = 0
@@ -355,6 +344,11 @@ fn live_inventory_verified(
     if catalog_sweep_seq(snap.level.client.target, snap.ws, snap.origin) != init_sweep_seq { return Err(LIVE_PLAN_SWEEP_RETRY_SENTINEL) }
     if allow_inv_yield && packs_added > 0 && now_mono_ms() >= inv_yield_at_ms && has_newer_head() { if let Some(ss) = step_stats { ss.packs_added += packs_added }; return Err(LIVE_STEP_YIELDED) }
     let hashes = groups[locator]
+    if match broken_locs { Some(bl) => bl.contains(locator); None => false } {
+      if let Some(vp) = verified_packs { vp.remove(locator) }
+      for h in hashes { live_clear_verified(st, h); st.confirmed_broken_locators.set(h, locator); st.inv.broken.set(h, true) }
+      continue
+    }
     match live_verify_pack_cached(snap, locator, hashes, st, verified_packs, init_sweep_seq, now_mono_ms) {
       Ok(added) => packs_added += added
       Err(e) if e == s3_error_text(station_replica::S3ErrorKind::NotFound) => {
@@ -489,8 +483,9 @@ fn live_build_plan(
       if proven.contains(hash) { existing.set(hash, true) }
     }
   }
+  for hash in carry.recheck_existing.keys() { let _ = existing.remove(hash) }
   for hash in existing.keys() { let _ = wanted.remove(hash) }
-  let inv_state = match s3_step("inventory", fn() { live_inventory_verified(snap, wanted, verified_packs, init.sweep_seq, step_ms, has_newer_head, now_mono_ms, step_stats=step_stats, allow_inv_yield=allow_inv_yield) }) {
+  let inv_state = match s3_step("inventory", fn() { live_inventory_verified(snap, wanted, verified_packs, init.sweep_seq, step_ms, has_newer_head, now_mono_ms, step_stats=step_stats, allow_inv_yield=allow_inv_yield, broken_locs=Some(carry.broken_locs)) }) {
     Ok(s) => s
     Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => return Ok(PlanRetry(false))
     Err(e) if e == LIVE_PLAN_SWEEP_RETRY_SENTINEL => return Ok(PlanRetry(true))

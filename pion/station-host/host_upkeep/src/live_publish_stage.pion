@@ -38,11 +38,13 @@ struct LiveCarry {
   bundles : Map[String, LiveStagedBundle]
   logs : Map[String, LiveStagedLog]
   verify_paths : Map[String, Bool]
+  recheck_existing : Map[String, Bool]
+  broken_locs : Map[String, Bool]
   mut swept : Bool
 }
 
 fn LiveCarry::new() -> LiveCarry {
-  LiveCarry::{ cas: Map::new(), bundle_entries: Map::new(), bundles: Map::new(), logs: Map::new(), verify_paths: Map::new(), swept: false }
+  LiveCarry::{ cas: Map::new(), bundle_entries: Map::new(), bundles: Map::new(), logs: Map::new(), verify_paths: Map::new(), recheck_existing: Map::new(), broken_locs: Map::new(), swept: false }
 }
 
 struct LiveStagedPass {
@@ -570,14 +572,9 @@ fn live_commit_pass(
     let now_ms = cat.client.catalog_time()
     let adopted_new : Map[String, Bool] = Map::new()
     let adopted_bundles : Array[(LiveStagedBundle, Array[String])] = []
-    let (pw_present, pw_broken) = if !round_swept {
-      match prewrite {
-        Some(pw) => (Some(pw.adopt_present), Some(pw.adopt_broken))
-        None => (None, None)
-      }
-    } else {
-      (None, None)
-    }
+    let (pw_present, pw_broken) = match (round_swept, prewrite) { (false, Some(pw)) => (Some(pw.adopt_present), Some(pw.adopt_broken)); _ => (None, None) }
+    let commit_broken_locs : Map[String, Bool] = Map::new()
+    let retry_clear = [false]
     cat.forbid_remote_leaf_reads = allow_contended_retry
     let adopt_res = fn() -> Result[Bool, String] {
       for c in stager.cas_order {
@@ -587,8 +584,9 @@ fn live_commit_pass(
       }
       let pre_deferred = [false]
       let pre_broken = live_precheck_adopt_small_priors(cat, inv, stager.bundles, contended, prev_set,
-        defer_remote_prior=true, deferred=Some(pre_deferred),
-        prewrite_present=pw_present, prewrite_broken=pw_broken)?
+        defer_remote_prior=true, deferred=Some(pre_deferred), prewrite_present=pw_present, prewrite_broken=pw_broken,
+        broken_locs=Some(commit_broken_locs), known_broken_locs=Some(carry.broken_locs))?
+      if live_commit_broken_pack_retry(plan, stager.newly_written, commit_broken_locs, carry, verified_packs) { retry_clear[0] = true; return Ok(false) }
       if pre_deferred[0] { return Ok(false) }
       for b in stager.bundles {
         if !live_adopt_bundle(cat, inv, b, contended, obj_swept, now_ms, carry, prev_set, checked_broken=Some(pre_broken), adopted_new=Some(adopted_new), adopted_bundles=Some(adopted_bundles),
@@ -600,7 +598,7 @@ fn live_commit_pass(
     cat.forbid_remote_leaf_reads = false
     match adopt_res {
       Ok(true) => ()
-      Ok(false) => return Ok(Retry(false))
+      Ok(false) => return Ok(Retry(retry_clear[0]))
       Err(e) if e == CATALOG_COLD_LEAF_DEFERRED => return Ok(Retry(false))
       Err(e) => return Err(e)
     }
