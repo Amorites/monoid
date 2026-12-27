@@ -450,3 +450,73 @@ fn live_verify_contended_legacy_reuse(
   }
   Ok(true)
 }
+
+fn LiveVerifiedPacks::remove(self : LiveVerifiedPacks, locator : String) -> Unit {
+  if let Some(vp) = self.packs.get(locator) {
+    let _ = self.packs.remove(locator)
+    if self.packs.length() == 0 {
+      self.total_entries = 0
+      self.earliest_verified_at_mono_ms = 0L
+      return
+    }
+    self.total_entries -= vp.entries.length()
+    if self.total_entries < 0 { self.total_entries = 0 }
+    if vp.verified_at_mono_ms == self.earliest_verified_at_mono_ms {
+      let mut earliest = 0L
+      let mut has_any = false
+      for k in self.packs.keys() {
+        let t = self.packs[k].verified_at_mono_ms
+        if !has_any || t < earliest { earliest = t; has_any = true }
+      }
+      self.earliest_verified_at_mono_ms = if has_any { earliest } else { 0L }
+    }
+  }
+}
+
+fn live_push_meta_candidate(
+  out : Map[String, Array[station_replica::FileMeta]],
+  hash : String,
+  m : station_replica::FileMeta,
+  head_files : Map[String, Int64],
+) -> Unit {
+  if head_files.get(hash) != Some(m.orig_size) { return }
+  let list = out.get(hash).unwrap_or([])
+  for c in list {
+    if c.stored_sha256 == m.stored_sha256 { return }
+  }
+  list.push(m)
+  out.set(hash, list)
+}
+
+fn live_collect_previous_candidates(
+  heads : Map[String, LiveHead],
+  head : station_replica::Head,
+) -> Map[String, Array[station_replica::FileMeta]] {
+  let out : Map[String, Array[station_replica::FileMeta]] = Map::new()
+  if let Some(cur) = heads.get(head.gen) {
+    for hash in cur.meta.keys() { live_push_meta_candidate(out, hash, cur.meta[hash], head.files) }
+  }
+  for g in heads.keys() {
+    let p = heads[g]
+    if p.legacy || g == head.gen { continue }
+    for hash in p.meta.keys() { live_push_meta_candidate(out, hash, p.meta[hash], head.files) }
+  }
+  out
+}
+
+fn live_pick_present_meta(
+  cands : Map[String, Array[station_replica::FileMeta]],
+  hash : String,
+  orig_size : Int64,
+  present : Map[String, Bool],
+) -> Option[station_replica::FileMeta] {
+  match cands.get(hash) {
+    Some(list) => {
+      for m in list {
+        if m.orig_size == orig_size && present.contains(m.stored_sha256) { return Some(m) }
+      }
+      None
+    }
+    None => None
+  }
+}

@@ -443,7 +443,6 @@ fn live_build_plan(
   }
   if behind(head, held) || tombstone { return Err("S3 already holds a newer generation") }
   let current = heads.get(gen)
-  let mut previous : Map[String, station_replica::FileMeta] = Map::new()
   match current {
     Some(h) => {
       if h.head.to > head.to { return Err("S3 already holds a newer generation") }
@@ -453,22 +452,16 @@ fn live_build_plan(
           if h.head.files.get(hash) != head.files.get(hash) { return Err("Conflicting S3 copy head") }
         }
       }
-      previous = h.meta.copy()
     }
     None => ()
   }
-  for g in heads.keys() {
-    let p = heads[g]
-    if p.legacy || g == gen { continue }
-    for hash in p.meta.keys() {
-      let m = p.meta[hash]
-      let have = match previous.get(hash) { Some(c) => Some(c.orig_size); None => None }
-      if head.files.get(hash) == Some(m.orig_size) && have != Some(m.orig_size) { previous.set(hash, m) }
-    }
-  }
+  let previous = live_collect_previous_candidates(heads, head)
   let wanted : Map[String, Bool] = Map::new()
   for hash in head.files.keys() {
-    match previous.get(hash) { Some(m) => wanted.set(m.stored_sha256, true); None => wanted.set(hash, true) }
+    match previous.get(hash) {
+      Some(list) if list.length() > 0 => { for m in list { wanted.set(m.stored_sha256, true) } }
+      _ => wanted.set(hash, true)
+    }
   }
   if legacy.length() > 0 { live_add_legacy_wanted(heads, legacy, head, carry, wanted) }
   for hash in tf.keys() { if !head.files.contains(hash) { wanted.set(hash, true) } }
@@ -490,16 +483,14 @@ fn live_build_plan(
   let meta : Map[String, station_replica::FileMeta] = Map::new()
   let need : Array[String] = []
   for hash in head.files.keys() {
+    let picked = live_pick_present_meta(previous, hash, head.files[hash], inv.present)
     if !originals && !light.contains(hash) && !tf.contains(hash) {
-      match previous.get(hash) {
-        Some(m) if m.orig_size == head.files[hash] && inv.present.contains(m.stored_sha256) => meta.set(hash, m)
-        _ => ()
-      }
+      if let Some(m) = picked { meta.set(hash, m) }
       continue
     }
-    match previous.get(hash) {
-      Some(m) if m.orig_size == head.files[hash] && inv.present.contains(m.stored_sha256) => meta.set(hash, m)
-      _ => need.push(hash)
+    match picked {
+      Some(m) => meta.set(hash, m)
+      None => need.push(hash)
     }
   }
   let pending = live_order_pending(tf, head.files, inv.present, hot_chunks)
@@ -665,35 +656,24 @@ fn live_verify_contended_deps(
   }
   // P0-2 safety net: retry if fresh heads reference an attachment omitted by Phase 1B whose catalog
   // entry now points to a live path/locator different from the one Phase 1B confirmed missing.
-  let fresh_previous : Map[String, station_replica::FileMeta] = match heads.get(head.gen) {
-    Some(h) => h.meta.copy()
-    None => Map::new()
-  }
-  for g in heads.keys() {
-    let p = heads[g]
-    if p.legacy || g == head.gen { continue }
-    for hash in p.meta.keys() {
-      let m = p.meta[hash]
-      let have = match fresh_previous.get(hash) { Some(c) => Some(c.orig_size); None => None }
-      if head.files.get(hash) == Some(m.orig_size) && have != Some(m.orig_size) { fresh_previous.set(hash, m) }
-    }
-  }
+  let fresh_previous = live_collect_previous_candidates(heads, head)
   for hash in head.files.keys() {
-    match fresh_previous.get(hash) {
-      Some(m) if m.orig_size == head.files[hash] && !meta.contains(hash) && !stager_meta.contains(hash) => {
-        let s = m.stored_sha256
-        match cat.get("c:" + s)? {
-          Some(v) if v == "b:s:" + s => {
-            match cat.get("b:s:" + s)? {
-              Some(loc) if plan.confirmed_broken_locators.get(s) != Some(loc) => return Ok(None)
-              _ => ()
+    if !meta.contains(hash) && !stager_meta.contains(hash) {
+      if let Some(list) = fresh_previous.get(hash) {
+        for m in list {
+          let s = m.stored_sha256
+          match cat.get("c:" + s)? {
+            Some(v) if v == "b:s:" + s => {
+              match cat.get("b:s:" + s)? {
+                Some(loc) if plan.confirmed_broken_locators.get(s) != Some(loc) => return Ok(None)
+                _ => ()
+              }
             }
+            Some(v) if plan.confirmed_broken_paths.get(s) != Some(v) => return Ok(None)
+            _ => ()
           }
-          Some(v) if plan.confirmed_broken_paths.get(s) != Some(v) => return Ok(None)
-          _ => ()
         }
       }
-      _ => ()
     }
   }
   Ok(Some((inv, meta)))

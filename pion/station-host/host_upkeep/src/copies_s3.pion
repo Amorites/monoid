@@ -59,6 +59,7 @@ struct S3Keeping {
   mut retained_logs_needs_verify : Bool
   verified_packs : LiveVerifiedPacks
   conditions_checked : Map[String, Bool]
+  replay_pending : Array[Bool]
 }
 
 fn S3Backup::start(w : World, loose : Scope, data : String, exports : host_runtime::BoundedChan[ExportAsk], history : CopyHistory, refresh : LiveRefresh, plane : Option[host_mesh::PlaneInbox] = None, traces~ : Option[host_runtime::BoundedChan[String]] = None, overview~ : Option[CopiesOverviewBus] = None) -> S3Backup {
@@ -602,7 +603,7 @@ fn S3Backup::sync(
         },refresh,prior,fn(r : LiveReceipt) -> Unit { state.live = Some(r) },store,Some(state.retained_logs),fn() -> Bool {
           let window_open = state.step_window_start_mono_ms < 0L || now_mono_ms() - state.step_window_start_mono_ms < step_yield_window_ms
           window_open && state.zero_progress_yields < S3_STEP_YIELD_LIMIT && self.has_newer_head_for(head.workspace, target, slot, said)
-        },step_ms,step_staged,Some(state.verified_packs),now_mono_ms,log_err,prior_ticket=state.pin_ticket,keep_ticket=fn(t : S3PinTicket) -> Unit { state.pin_ticket = t; kept_step_pin = !(t is S3PinTicket::NotSent) },landed_chunks=Some(state.landed_chunks),step_stats=Some(step_stats),on_hard_evicts=on_he,published_partial=Some(fn(_) {}),allow_inv_yield=state.zero_progress_yields < S3_INV_YIELD_ZERO_PROGRESS_LIMIT)
+        },step_ms,step_staged,Some(state.verified_packs),now_mono_ms,log_err,prior_ticket=state.pin_ticket,keep_ticket=fn(t : S3PinTicket) -> Unit { state.pin_ticket = t; kept_step_pin = !(t is S3PinTicket::NotSent) },landed_chunks=Some(state.landed_chunks),step_stats=Some(step_stats),on_hard_evicts=on_he,published_partial=Some(fn(_) {}),allow_inv_yield=state.zero_progress_yields < S3_INV_YIELD_ZERO_PROGRESS_LIMIT,replay_pending=Some(state.replay_pending))
       }
       _ => if target.kind == "broker" {
         return Err(s3_failed("Cloud Broker targets require live catalog sync"))
@@ -760,7 +761,7 @@ fn S3Backup::sync(
       state.again = -1L
     }
     Err(e) => {
-      if e.why == catalog_bad || e.why == "the cloud archive is not in the S3/R2 target" || e.why == "Invalid S3 object size" { state.verified_packs.clear() }
+      if live_adopt_prior_pack_missing_or_corrupt(e.why) || e.why == "the cloud archive is not in the S3/R2 target" || e.why == "Invalid S3 object size" { state.verified_packs.clear() }
       s3_reset_step_state(state, reset_window=window_expired)
       replica_level_s3_failed(on_trace, start_ms, now_ms(), e.why, e.reason)
       if !is_local_copy_change(e.why) {
