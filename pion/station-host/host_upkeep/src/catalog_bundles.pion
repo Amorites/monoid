@@ -181,7 +181,7 @@ fn Catalog::read_entry(self : Catalog, pack : CatalogPack, e : station_replica::
 }
 
 fn Catalog::verify_small(self : Catalog, ids : Array[String], eviction : Bool = false,
-  cancelled : () -> Bool = fn() -> Bool { false }) -> Result[Unit,String] {
+  cancelled : () -> Bool = fn() -> Bool { false }, bad_locators : Option[Array[String]] = None) -> Result[Unit,String] {
   let groups : Map[String,Map[String,Bool]] = Map::new()
   for id in ids {
     let locator = self.get(id)?.unwrap_or("")
@@ -191,10 +191,16 @@ fn Catalog::verify_small(self : Catalog, ids : Array[String], eviction : Bool = 
   }
   for locator in groups.keys() {
     if cancelled() { return Err(CLOUD_STOPPED) }
-    let pack = self.open_pack(locator,eviction)?
+    let pack = match self.open_pack(locator,eviction) {
+      Ok(p) => p
+      Err(e) => { if let Some(b) = bad_locators { b.push(locator) }; return Err(e) }
+    }
     let group = groups.get(locator).unwrap_or(Map::new())
     for e in pack.dir.entries { let _ = group.remove(catalog_logical(e.hash,e.stored)) }
-    if group.length() != 0 { return Err(catalog_bad) }
+    if group.length() != 0 {
+      if let Some(b) = bad_locators { b.push(locator) }
+      return Err(catalog_bad)
+    }
   }
   Ok(())
 }

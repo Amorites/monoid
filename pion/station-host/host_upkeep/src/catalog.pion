@@ -219,10 +219,7 @@ fn Catalog::open(client : station_replica::S3Client, ws : String, origin : Strin
         _ if a.owner != origin && a.formerly => catalog_s3(fence.claim_formerly(state,a.owner,origin))?
         _ => catalog_s3(fence.claim(a.owner))?
       }
-      if next.pin.hash != old {
-        (a.save)(next.pin,true)?
-        if replayed && old != "" { catalog_note_remote_replay(client.target, ws, origin) }
-      }
+      if next.pin.hash != old { (a.save)(next.pin,true)? }
       state = Some(next)
     }
     None => ()

@@ -575,6 +575,7 @@ fn live_publish(
   // (each pass but the last sends something, or is the one that publishes the chats alone)
   while true {
     pass += 1
+    if let Some(ss) = step_stats { ss.remaining_known = false; ss.remaining_chunks = 0; ss.remaining_bytes = 0L }
     // Phase 1A: unlocked remote open (fence.read + C1 GET), then short pure-local lock verification.
     let t_plan0 = clock_monotonic_us() / 1000L
     let note_plan = fn() -> Unit {

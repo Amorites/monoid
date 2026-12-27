@@ -219,6 +219,7 @@ fn live_keeps_prior(
   plan : LivePlan,
   snap : LiveSnapshot,
   stored : String,
+  verified_packs : Option[LiveVerifiedPacks] = None,
 ) -> Result[Option[Bool], String] {
   match snap.read_cat_get("c:" + stored) {
     Ok(None) => return Ok(Some(false))
@@ -235,7 +236,7 @@ fn live_keeps_prior(
     confirmed_broken_paths: plan.confirmed_broken_paths,
     confirmed_broken_locators: plan.confirmed_broken_locators,
   }
-  match live_recheck_entry(snap, stored, plan_st) {
+  match live_recheck_entry(snap, stored, plan_st, verified_packs=verified_packs) {
     Ok(()) => Ok(Some(plan.inv.present.contains(stored)))
     Err(e) if e == LIVE_PLAN_RETRY_SENTINEL => Ok(None)
     Err(e) if live_adopt_prior_pack_missing_or_corrupt(e) => {
@@ -278,7 +279,7 @@ fn live_verify_legacy_reuse_unlocked(
     let stored = m.stored_sha256
     if seen_stored.contains(stored) || !live_matches_legacy(plan.legacy, hash, m.orig_size) { continue }
     if stager.newly_written.contains(stored) {
-      match live_keeps_prior(plan, snap, stored)? {
+      match live_keeps_prior(plan, snap, stored, verified_packs=verified_packs)? {
         Some(true) => ()
         Some(false) => continue
         None => return Ok(LegacyReuseOutcome::Retry)
@@ -383,7 +384,8 @@ fn live_verify_legacy_reuse_unlocked(
     }
     if !restart && small.length() > 0 {
       // Bypass `self.opened` and `verified_packs` so `verified_tail` validates `p:` directly.
-      match snap.cat.verify_small(small, eviction=true, cancelled=stop) {
+      let failed_locs : Array[String] = []
+      match snap.cat.verify_small(small, eviction=true, cancelled=stop, bad_locators=Some(failed_locs)) {
         Ok(()) => ()
         Err(e) if stop() || e == CLOUD_STOPPED || e == S3_STOPPED => return Err(S3_STOPPED)
         Err(e) if live_is_stale_read_error(e) => {
@@ -391,7 +393,7 @@ fn live_verify_legacy_reuse_unlocked(
           else if moved_since_plan { return Ok(LegacyReuseOutcome::Retry) }
           else {
             if let Some(vp) = verified_packs {
-              for k in entries.keys() { let loc = entries[k].b_loc; if loc != "" { vp.remove(loc) } }
+              for loc in failed_locs { if loc != "" { vp.remove(loc) } }
             }
             return Err(e)
           }
@@ -399,7 +401,7 @@ fn live_verify_legacy_reuse_unlocked(
         Err(e) => {
           if e.starts_with("S3 412") || live_adopt_prior_pack_missing_or_corrupt(e) || e == "Invalid S3 object size" {
             if let Some(vp) = verified_packs {
-              for k in entries.keys() { let loc = entries[k].b_loc; if loc != "" { vp.remove(loc) } }
+              for loc in failed_locs { if loc != "" { vp.remove(loc) } }
             }
           }
           return Err(e)

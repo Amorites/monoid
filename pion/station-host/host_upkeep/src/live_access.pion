@@ -688,7 +688,7 @@ fn live_sync_with(
     }
     let cat = Catalog::open(level.client,ws,origin,Some(CatalogAccess::{..access,check:check}),sink=eff_sink)?
     opened = true
-    let pending_replay = catalog_take_live_replay(level.client.target, ws, origin)
+    let pending_replay = catalog_take_live_replay(db, level.client.target, ws, origin)
     if cat.replayed || pending_replay {
       keep_generation = false
       if let Some(vp) = verified_packs { vp.clear() }
@@ -704,7 +704,7 @@ fn live_sync_with(
       level.client, eff_sink, db, target, ws, origin, origin, [], backup, stop_now, stop_now, open_catalog,
       op="live_publish_plan", claim_op="live_publish_claim",
       after_open_locked=fn(ro_cat, access) {
-        let pending_replay = catalog_take_live_replay(level.client.target, ws, origin)
+        let pending_replay = catalog_take_live_replay(db, level.client.target, ws, origin)
         if ro_cat.replayed || pending_replay {
           keep_generation = false
           if let Some(vp) = verified_packs { vp.clear() }
