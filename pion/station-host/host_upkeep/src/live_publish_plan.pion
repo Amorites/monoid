@@ -453,17 +453,17 @@ fn live_build_plan(
           if h.head.files.get(hash) != head.files.get(hash) { return Err("Conflicting S3 copy head") }
         }
       }
-      previous = if originals { h.meta } else { h.meta.copy() }
+      previous = h.meta.copy()
     }
     None => ()
   }
-  if !originals {
-    for g in heads.keys() {
-      let p = heads[g]
-      if p.legacy || g == gen { continue }
-      for hash in p.meta.keys() {
-        if head.files.contains(hash) && !previous.contains(hash) { previous.set(hash, p.meta[hash]) }
-      }
+  for g in heads.keys() {
+    let p = heads[g]
+    if p.legacy || g == gen { continue }
+    for hash in p.meta.keys() {
+      let m = p.meta[hash]
+      let have = match previous.get(hash) { Some(c) => Some(c.orig_size); None => None }
+      if head.files.get(hash) == Some(m.orig_size) && have != Some(m.orig_size) { previous.set(hash, m) }
     }
   }
   let wanted : Map[String, Bool] = Map::new()
@@ -666,16 +666,16 @@ fn live_verify_contended_deps(
   // P0-2 safety net: retry if fresh heads reference an attachment omitted by Phase 1B whose catalog
   // entry now points to a live path/locator different from the one Phase 1B confirmed missing.
   let fresh_previous : Map[String, station_replica::FileMeta] = match heads.get(head.gen) {
-    Some(h) => if originals { h.meta } else { h.meta.copy() }
+    Some(h) => h.meta.copy()
     None => Map::new()
   }
-  if !originals {
-    for g in heads.keys() {
-      let p = heads[g]
-      if p.legacy || g == head.gen { continue }
-      for hash in p.meta.keys() {
-        if head.files.contains(hash) && !fresh_previous.contains(hash) { fresh_previous.set(hash, p.meta[hash]) }
-      }
+  for g in heads.keys() {
+    let p = heads[g]
+    if p.legacy || g == head.gen { continue }
+    for hash in p.meta.keys() {
+      let m = p.meta[hash]
+      let have = match fresh_previous.get(hash) { Some(c) => Some(c.orig_size); None => None }
+      if head.files.get(hash) == Some(m.orig_size) && have != Some(m.orig_size) { fresh_previous.set(hash, m) }
     }
   }
   for hash in head.files.keys() {

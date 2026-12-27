@@ -664,8 +664,8 @@ fn live_sync_with(
   // (the catalog keeps `check`: it holds the origin alone, never the whole head)
   let origin = head.origin
   let open_catalog = fn() -> Result[Catalog,String] {
+    keep_generation = false
     let access = s3_step("store",fn() { catalog_access(db,target,ws,origin,origin,[],backup) })?
-    keep_generation = stamp.ends_with(":") && (match access.pin { Some(p) => p.ledger.is_none(); None => true })
     let mut opened = false
     let check = fn() -> Result[Unit,String] {
       if host_runtime::cancelled(level.stop) { return Err(S3_STOPPED) }
@@ -678,7 +678,12 @@ fn live_sync_with(
     let guarded = CatalogAccess::{..access,check:check}
     let cat = Catalog::open(level.client,ws,origin,Some(guarded),sink=eff_sink)?
     opened = true
-    if cat.replayed { keep_generation = false; return Err(live_stale) }
+    if cat.replayed {
+      keep_generation = false
+      if let Some(vp) = verified_packs { vp.clear() }
+      return Err(live_stale)
+    }
+    keep_generation = stamp != ""
     check()?
     Ok(cat)
   }
@@ -687,8 +692,8 @@ fn live_sync_with(
     let (cat, mod_seq, sweep_seq) = catalog_open_plan_unlocked(
       level.client, eff_sink, db, target, ws, origin, origin, [], backup, stop_now, stop_now, open_catalog,
       op="live_publish_plan", claim_op="live_publish_claim",
-      after_open_locked=fn(_ro_cat, access) {
-        keep_generation = stamp.ends_with(":") && (match access.pin { Some(p) => p.ledger.is_none(); None => true })
+      after_open_locked=fn(ro_cat, access) {
+        keep_generation = !ro_cat.replayed && stamp != ""
         let check = fn() -> Result[Unit,String] {
           if stop_now() { return Err(S3_STOPPED) }
           s3_step("store",fn() {
